@@ -14,7 +14,11 @@ static GET_RUNNING_LOOP: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 
 pub fn get_running_loop(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
     GET_RUNNING_LOOP
-        .get_or_try_init(py, || py.import("asyncio")?.getattr("get_running_loop").map(Bound::unbind))?
+        .get_or_try_init(py, || {
+            py.import("asyncio")?
+                .getattr("get_running_loop")
+                .map(Bound::unbind)
+        })?
         .bind(py)
         .call0()
 }
@@ -37,17 +41,25 @@ impl Clone for TaskLocals {
 impl TaskLocals {
     #[must_use]
     pub fn new(event_loop: Bound<PyAny>) -> Self {
-        Self(Arc::new(TaskLocalsInner { context: event_loop.py().None(), event_loop: event_loop.into() }))
+        Self(Arc::new(TaskLocalsInner {
+            context: event_loop.py().None(),
+            event_loop: event_loop.into(),
+        }))
     }
     pub fn with_running_loop(py: Python) -> PyResult<Self> {
         Ok(Self::new(get_running_loop(py)?))
     }
     #[must_use]
     pub fn with_context(self, context: Bound<PyAny>) -> Self {
-        Self(Arc::new(TaskLocalsInner { event_loop: self.0.event_loop.clone_ref(context.py()), context: context.into() }))
+        Self(Arc::new(TaskLocalsInner {
+            event_loop: self.0.event_loop.clone_ref(context.py()),
+            context: context.into(),
+        }))
     }
     pub fn copy_context(self, py: Python) -> PyResult<Self> {
-        let ctx = py.import("contextvars")?.call_method0(intern!(py, "copy_context"))?;
+        let ctx = py
+            .import("contextvars")?
+            .call_method0(intern!(py, "copy_context"))?;
         Ok(self.with_context(ctx))
     }
     #[must_use]
@@ -74,7 +86,11 @@ pub fn into_future_with_locals(
     let aw = awaitable.unbind();
     let ctx = {
         let c = locals.context(py);
-        if c.is_none() { None } else { Some(c.unbind()) }
+        if c.is_none() {
+            None
+        } else {
+            Some(c.unbind())
+        }
     };
     Ok(b.call_in(
         ctx,
@@ -83,7 +99,10 @@ pub fn into_future_with_locals(
             if o.hasattr(intern!(py, "__await__"))? {
                 Ok(o)
             } else {
-                Err(PyTypeError::new_err(format!("object {} can't be used in 'await' expression", o.get_type().name()?)))
+                Err(PyTypeError::new_err(format!(
+                    "object {} can't be used in 'await' expression",
+                    o.get_type().name()?
+                )))
             }
         },
         |o| Ok(o.unbind()),
@@ -93,10 +112,10 @@ pub fn into_future_with_locals(
 
 pub mod tokio {
     use super::{get_running_loop, into_future_with_locals, Bridge, TaskLocals};
-    use pyo3::exceptions::PyRuntimeError;
-    use pyo3::prelude::{Bound, IntoPyObject, Py, PyAny, PyAnyMethods, Python, PyResult};
-    use std::future::Future;
     use ::tokio::runtime::{Builder, Runtime};
+    use pyo3::exceptions::PyRuntimeError;
+    use pyo3::prelude::{Bound, IntoPyObject, Py, PyAny, PyAnyMethods, PyResult, Python};
+    use std::future::Future;
     use std::sync::{LazyLock, Mutex, OnceLock};
 
     static BUILDER: LazyLock<Mutex<Builder>> = LazyLock::new(|| {
@@ -111,17 +130,25 @@ pub mod tokio {
     }
     static RUNTIME: OnceLock<Pyo3Runtime> = OnceLock::new();
 
-        pub fn init(builder: Builder) {
+    pub fn init(builder: Builder) {
         *BUILDER.lock().unwrap() = builder;
     }
 
-        #[allow(clippy::result_unit_err)]
+    #[allow(clippy::result_unit_err)]
     pub fn init_with_runtime(runtime: &'static Runtime) -> Result<(), ()> {
         RUNTIME.set(Pyo3Runtime::Borrowed(runtime)).map_err(|_| ())
     }
 
     pub fn get_runtime<'a>() -> &'a Runtime {
-        match RUNTIME.get_or_init(|| Pyo3Runtime::Owned(BUILDER.lock().unwrap().build().expect("Unable to build Tokio runtime"))) {
+        match RUNTIME.get_or_init(|| {
+            Pyo3Runtime::Owned(
+                BUILDER
+                    .lock()
+                    .unwrap()
+                    .build()
+                    .expect("Unable to build Tokio runtime"),
+            )
+        }) {
             Pyo3Runtime::Owned(r) => r,
             Pyo3Runtime::Borrowed(r) => r,
         }
@@ -157,7 +184,11 @@ pub mod tokio {
         }
     }
 
-    pub fn future_into_py_with_locals<F, T>(py: Python, locals: TaskLocals, fut: F) -> PyResult<Bound<PyAny>>
+    pub fn future_into_py_with_locals<F, T>(
+        py: Python,
+        locals: TaskLocals,
+        fut: F,
+    ) -> PyResult<Bound<PyAny>>
     where
         F: Future<Output = PyResult<T>> + Send + 'static,
         T: for<'py> IntoPyObject<'py> + Send + 'static,
@@ -174,7 +205,11 @@ pub mod tokio {
         future_into_py_with_locals(py, get_current_locals(py)?, fut)
     }
 
-    pub fn future_into_py_with_locals_inline<F, T>(py: Python, locals: TaskLocals, fut: F) -> PyResult<Bound<PyAny>>
+    pub fn future_into_py_with_locals_inline<F, T>(
+        py: Python,
+        locals: TaskLocals,
+        fut: F,
+    ) -> PyResult<Bound<PyAny>>
     where
         F: Future<Output = PyResult<T>> + Send + 'static,
         T: for<'py> IntoPyObject<'py> + Send + 'static,
@@ -191,7 +226,11 @@ pub mod tokio {
         future_into_py_with_locals_inline(py, get_current_locals(py)?, fut)
     }
 
-    pub fn local_future_into_py_with_locals<F, T>(py: Python, locals: TaskLocals, fut: F) -> PyResult<Bound<PyAny>>
+    pub fn local_future_into_py_with_locals<F, T>(
+        py: Python,
+        locals: TaskLocals,
+        fut: F,
+    ) -> PyResult<Bound<PyAny>>
     where
         F: Future<Output = PyResult<T>> + 'static,
         T: for<'py> IntoPyObject<'py> + 'static,
@@ -208,7 +247,9 @@ pub mod tokio {
         local_future_into_py_with_locals(py, get_current_locals(py)?, fut)
     }
 
-    pub fn into_future(awaitable: Bound<PyAny>) -> PyResult<impl Future<Output = PyResult<Py<PyAny>>> + Send> {
+    pub fn into_future(
+        awaitable: Bound<PyAny>,
+    ) -> PyResult<impl Future<Output = PyResult<Py<PyAny>>> + Send> {
         let locals = get_current_locals(awaitable.py())?;
         into_future_with_locals(&locals, awaitable)
     }
@@ -228,7 +269,8 @@ pub mod tokio {
             Ok(())
         })?;
         event_loop.call_method1("run_until_complete", (pyfut,))?;
-        rx.try_recv().map_err(|_| PyRuntimeError::new_err("future did not complete"))
+        rx.try_recv()
+            .map_err(|_| PyRuntimeError::new_err("future did not complete"))
     }
 
     pub fn run<F, T>(py: Python, fut: F) -> PyResult<T>

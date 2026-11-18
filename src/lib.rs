@@ -34,9 +34,18 @@ struct InlineBuf([u8; INLINE_CAP]);
 type ConvFn = fn(InlineBuf, Python<'_>) -> PyResult<Py<PyAny>>;
 
 enum JobKind {
-    FinishInline { target: Py<PyAny>, conv: ConvFn, buf: InlineBuf },
-    FinishPy { target: Py<PyAny>, res: PyResult<Py<PyAny>> },
-    Cancel { slot: Arc<Slot> },
+    FinishInline {
+        target: Py<PyAny>,
+        conv: ConvFn,
+        buf: InlineBuf,
+    },
+    FinishPy {
+        target: Py<PyAny>,
+        res: PyResult<Py<PyAny>>,
+    },
+    Cancel {
+        slot: Arc<Slot>,
+    },
     Boxed(Job),
     Void,
 }
@@ -49,14 +58,21 @@ where
         Ok(v) if std::mem::size_of::<T>() <= INLINE_CAP && std::mem::align_of::<T>() <= 8 => {
             let conv: ConvFn = |buf, py| to_py(py, unsafe { buf.0.as_ptr().cast::<T>().read() });
             let mut buf = InlineBuf([0u8; INLINE_CAP]);
-            unsafe { buf.0.as_mut_ptr().cast::<T>().write(v); }
+            unsafe {
+                buf.0.as_mut_ptr().cast::<T>().write(v);
+            }
             JobKind::FinishInline { target, conv, buf }
         }
         Ok(v) => {
             let b = b.clone();
-            JobKind::Boxed(Box::new(move |py| finish_future(py, &b, &target, to_py(py, v))))
+            JobKind::Boxed(Box::new(move |py| {
+                finish_future(py, &b, &target, to_py(py, v))
+            }))
         }
-        Err(e) => JobKind::FinishPy { target, res: Err(e) },
+        Err(e) => JobKind::FinishPy {
+            target,
+            res: Err(e),
+        },
     }
 }
 
@@ -82,7 +98,10 @@ unsafe impl Sync for Ring {}
 impl Ring {
     fn new() -> Self {
         let cells: Vec<Cell> = (0..RING_SIZE)
-            .map(|i| Cell { seq: AtomicUsize::new(i), job: UnsafeCell::new(MaybeUninit::uninit()) })
+            .map(|i| Cell {
+                seq: AtomicUsize::new(i),
+                job: UnsafeCell::new(MaybeUninit::uninit()),
+            })
             .collect();
         Self {
             cells: cells.into(),
@@ -98,11 +117,15 @@ impl Ring {
         let cell = &self.cells[pos & self.mask];
         let seq = cell.seq.load(Ordering::Acquire);
         if seq.cast_signed().wrapping_sub(pos.cast_signed()) == 0 {
-            unsafe { (*cell.job.get()).write(job); }
+            unsafe {
+                (*cell.job.get()).write(job);
+            }
             cell.seq.store(pos + 1, Ordering::Release);
             Ok(())
         } else {
-            unsafe { (*cell.job.get()).write(JobKind::Void); }
+            unsafe {
+                (*cell.job.get()).write(JobKind::Void);
+            }
             cell.seq.store(pos + 1, Ordering::Release);
             Err(job)
         }
@@ -116,9 +139,15 @@ impl Ring {
             let seq = cell.seq.load(Ordering::Acquire);
             let dif = seq.cast_signed().wrapping_sub((pos + 1).cast_signed());
             if dif == 0 {
-                if self.deq.0.compare_exchange_weak(pos, pos + 1, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+                if self
+                    .deq
+                    .0
+                    .compare_exchange_weak(pos, pos + 1, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok()
+                {
                     let job = unsafe { (*cell.job.get()).assume_init_read() };
-                    cell.seq.store(pos.wrapping_add(self.mask + 1), Ordering::Release);
+                    cell.seq
+                        .store(pos.wrapping_add(self.mask + 1), Ordering::Release);
                     return Some(job);
                 }
                 pos = self.deq.0.load(Ordering::Relaxed);
@@ -139,15 +168,30 @@ impl Ring {
 thread_local! { static SPARE: RefCell<Vec<JobKind>> = const { RefCell::new(Vec::new()) }; }
 static REGISTRY: Mutex<Vec<Arc<Bridge>>> = Mutex::new(Vec::new());
 
-pub fn init(py: Python<'_>, event_loop: &Bound<'_, PyAny>, handle: Handle) -> PyResult<Arc<Bridge>> {
+pub fn init(
+    py: Python<'_>,
+    event_loop: &Bound<'_, PyAny>,
+    handle: Handle,
+) -> PyResult<Arc<Bridge>> {
     let ptr = event_loop.as_ptr();
-    if let Some(b) = REGISTRY.lock().unwrap().iter().find(|b| b.event_loop.as_ptr() == ptr) {
+    if let Some(b) = REGISTRY
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|b| b.event_loop.as_ptr() == ptr)
+    {
         return Ok(b.clone());
     }
     let snapshot: Vec<Arc<Bridge>> = REGISTRY.lock().unwrap().clone();
     let closed: Vec<Arc<Bridge>> = snapshot
         .into_iter()
-        .filter(|b| b.event_loop.bind(py).call_method0(intern!(py, "is_closed")).and_then(|c| c.is_truthy()).unwrap_or(false))
+        .filter(|b| {
+            b.event_loop
+                .bind(py)
+                .call_method0(intern!(py, "is_closed"))
+                .and_then(|c| c.is_truthy())
+                .unwrap_or(false)
+        })
         .collect();
     let new = Bridge::new(py, event_loop, handle)?;
     {
@@ -199,6 +243,9 @@ pub struct Bridge {
     ensure_future: Py<PyAny>,
     drain_cb: Py<PyAny>,
     task_cls: Py<PyAny>,
+    task_kw: Py<PyDict>,
+    task_done: Py<PyAny>,
+    task_result: Py<PyAny>,
     eager: bool,
     coroutine_type: Py<PyAny>,
 }
@@ -217,15 +264,36 @@ impl Bridge {
         let (fut_done, fut_set_result, fut_set_exception) = {
             let probe = event_loop.getattr("create_future")?.call0()?;
             let ft = probe.get_type();
-            (ft.getattr("done")?.unbind(), ft.getattr("set_result")?.unbind(), ft.getattr("set_exception")?.unbind())
+            (
+                ft.getattr("done")?.unbind(),
+                ft.getattr("set_result")?.unbind(),
+                ft.getattr("set_exception")?.unbind(),
+            )
         };
-        let drainer = Py::new(py, Drainer {
-            #[cfg(feature = "io_uring")]
-            read_fd: false,
-            b: OnceLock::new(),
-        })?;
+        let task_cls = asyncio.getattr("Task")?;
+        let eager = py.version_info() >= (3, 12);
+        // Task kwargs never change per loop; Task.__init__ only reads them, so one dict serves every call.
+        let task_kw = PyDict::new(py);
+        task_kw.set_item("loop", event_loop)?;
+        if eager {
+            task_kw.set_item("eager_start", true)?;
+        }
+        let drainer = Py::new(
+            py,
+            Drainer {
+                #[cfg(feature = "io_uring")]
+                read_fd: false,
+                b: OnceLock::new(),
+            },
+        )?;
         #[cfg(feature = "io_uring")]
-        let efd_dr = Py::new(py, Drainer { read_fd: true, b: OnceLock::new() })?;
+        let efd_dr = Py::new(
+            py,
+            Drainer {
+                read_fd: true,
+                b: OnceLock::new(),
+            },
+        )?;
         #[allow(unused_mut)]
         let mut b = Arc::new(Self {
             ring: Ring::new(),
@@ -244,31 +312,42 @@ impl Bridge {
             fut_set_exception,
             ensure_future: asyncio.getattr("ensure_future")?.unbind(),
             drain_cb: drainer.clone_ref(py).into_any(),
-            task_cls: asyncio.getattr("Task")?.unbind(),
-            eager: py.version_info() >= (3, 12),
+            task_cls: task_cls.clone().unbind(),
+            task_kw: task_kw.unbind(),
+            task_done: task_cls.getattr("done")?.unbind(),
+            task_result: task_cls.getattr("result")?.unbind(),
+            eager,
             coroutine_type: py.import("types")?.getattr("CoroutineType")?.unbind(),
         });
         let _ = drainer.get().b.set(Arc::downgrade(&b));
         #[cfg(feature = "io_uring")]
         {
             let _ = efd_dr.get().b.set(Arc::downgrade(&b));
-            if let Err(e) = event_loop.call_method1("add_reader", (efd, efd_dr.into_any().bind(py))) {
+            if let Err(e) = event_loop.call_method1("add_reader", (efd, efd_dr.into_any().bind(py)))
+            {
                 Arc::get_mut(&mut b).unwrap().efd = -1;
-                unsafe { libc::close(efd); };
+                unsafe {
+                    libc::close(efd);
+                };
                 return Err(e);
             }
         }
         Ok(b)
     }
 
-        pub fn for_current_loop(py: Python<'_>) -> PyResult<Arc<Self>> {
+    pub fn for_current_loop(py: Python<'_>) -> PyResult<Arc<Self>> {
         let l = get_running_loop(py)?;
         Self::for_loop(py, &l)
     }
 
-        pub fn for_loop(py: Python<'_>, l: &Bound<'_, PyAny>) -> PyResult<Arc<Self>> {
+    pub fn for_loop(py: Python<'_>, l: &Bound<'_, PyAny>) -> PyResult<Arc<Self>> {
         let ptr = l.as_ptr();
-        if let Some(b) = REGISTRY.lock().unwrap().iter().find(|b| b.event_loop.as_ptr() == ptr) {
+        if let Some(b) = REGISTRY
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|b| b.event_loop.as_ptr() == ptr)
+        {
             return Ok(b.clone());
         }
         init(py, l, compat::tokio::get_runtime().handle().clone())
@@ -294,28 +373,33 @@ impl Bridge {
         }
     }
 
-        #[cfg(feature = "io_uring")]
+    #[cfg(feature = "io_uring")]
     fn efd_read(&self) {
         let mut v: u64 = 0;
-        unsafe { libc::read(self.efd, std::ptr::from_mut(&mut v).cast(), 8); }
+        unsafe {
+            libc::read(self.efd, std::ptr::from_mut(&mut v).cast(), 8);
+        }
     }
 
     fn pending(&self) -> bool {
         self.ring.in_flight() || !self.overflow.lock().unwrap().is_empty()
     }
 
-            #[cfg(not(feature = "io_uring"))]
+    #[cfg(not(feature = "io_uring"))]
     fn fail_all(&self) {
         self.scheduled.store(false, Ordering::Release);
         while self.ring.pop().is_some() {}
         *self.overflow.lock().unwrap() = Vec::new();
     }
 
-        pub fn report(&self, py: Python<'_>, msg: &str, err: &PyErr) {
+    pub fn report(&self, py: Python<'_>, msg: &str, err: &PyErr) {
         let ctx = PyDict::new(py);
         let _ = ctx.set_item("message", msg);
         let _ = ctx.set_item("exception", err.value(py));
-        let _ = self.event_loop.bind(py).call_method1("call_exception_handler", (ctx,));
+        let _ = self
+            .event_loop
+            .bind(py)
+            .call_method1("call_exception_handler", (ctx,));
     }
 }
 
@@ -324,7 +408,9 @@ impl Drop for Bridge {
         #[cfg(feature = "io_uring")]
         if self.efd >= 0 {
             let efd = self.efd;
-            unsafe { libc::close(efd); };
+            unsafe {
+                libc::close(efd);
+            };
         }
         while self.ring.pop().is_some() {}
         *self.overflow.lock().unwrap() = Vec::new();
@@ -344,23 +430,29 @@ fn hub() -> &'static Hub {
     HUB.get_or_init(|| {
         let th = std::thread::Builder::new()
             .name("pyaio-waker".into())
-            .spawn(|| loop {
-                std::thread::park();
-                let Some(h) = HUB.get() else { continue };
-                let list = std::mem::take(&mut *h.pending.lock().unwrap());
-                if list.is_empty() {
-                    continue;
-                }
-                Python::attach(|py| {
+            // One thread state for the hub's lifetime: a fresh attach per wake creates and destroys a
+            // PyThreadState, which costs far more than the wake itself on free-threaded builds.
+            .spawn(|| {
+                Python::attach(|py| loop {
+                    py.detach(std::thread::park);
+                    let Some(h) = HUB.get() else { continue };
+                    let list = std::mem::take(&mut *h.pending.lock().unwrap());
                     for b in list {
-                        if b.call_soon_threadsafe.bind(py).call1((b.drain_cb.bind(py),)).is_err() {
+                        if b.call_soon_threadsafe
+                            .bind(py)
+                            .call1((b.drain_cb.bind(py),))
+                            .is_err()
+                        {
                             b.fail_all();
                         }
                     }
-                });
+                })
             })
             .expect("spawn pyaio waker");
-        Hub { pending: Mutex::new(Vec::new()), thread: th.thread().clone() }
+        Hub {
+            pending: Mutex::new(Vec::new()),
+            thread: th.thread().clone(),
+        }
     })
 }
 
@@ -451,7 +543,11 @@ impl<R> Future for CallFuture<R> {
         match Pin::new(&mut self.rx).poll(cx) {
             Poll::Ready(r) => {
                 self.done = true;
-                Poll::Ready(r.unwrap_or_else(|_| Err(PyRuntimeError::new_err("pyaio: event loop closed or call dropped"))))
+                Poll::Ready(r.unwrap_or_else(|_| {
+                    Err(PyRuntimeError::new_err(
+                        "pyaio: event loop closed or call dropped",
+                    ))
+                }))
             }
             Poll::Pending => Poll::Pending,
         }
@@ -460,13 +556,15 @@ impl<R> Future for CallFuture<R> {
 impl<R> Drop for CallFuture<R> {
     fn drop(&mut self) {
         if !self.done && self.cancel_on_drop {
-            self.bridge.push(JobKind::Cancel { slot: self.slot.clone() });
+            self.bridge.push(JobKind::Cancel {
+                slot: self.slot.clone(),
+            });
         }
     }
 }
 
 impl Bridge {
-                pub fn call<R, M, C>(self: &Arc<Self>, make: M, conv: C) -> CallFuture<R>
+    pub fn call<R, M, C>(self: &Arc<Self>, make: M, conv: C) -> CallFuture<R>
     where
         R: Send + 'static,
         M: for<'py> FnOnce(Python<'py>) -> PyResult<Bound<'py, PyAny>> + Send + 'static,
@@ -475,7 +573,42 @@ impl Bridge {
         self.call_in(None, make, conv)
     }
 
-        pub fn call_in<R, M, C>(self: &Arc<Self>, context: Option<Py<PyAny>>, make: M, conv: C) -> CallFuture<R>
+    pub fn call_in<R, M, C>(
+        self: &Arc<Self>,
+        context: Option<Py<PyAny>>,
+        make: M,
+        conv: C,
+    ) -> CallFuture<R>
+    where
+        R: Send + 'static,
+        M: for<'py> FnOnce(Python<'py>) -> PyResult<Bound<'py, PyAny>> + Send + 'static,
+        C: for<'py> FnOnce(Bound<'py, PyAny>) -> PyResult<R> + Send + 'static,
+    {
+        self.call_with(context.map(|c| (c, false)), make, conv)
+    }
+
+    /// Like `call_in`, but the task runs in `context` itself rather than a copy of it, so the
+    /// context variables it sets stay visible to later tasks run in the same context.
+    pub fn call_in_shared<R, M, C>(
+        self: &Arc<Self>,
+        context: Py<PyAny>,
+        make: M,
+        conv: C,
+    ) -> CallFuture<R>
+    where
+        R: Send + 'static,
+        M: for<'py> FnOnce(Python<'py>) -> PyResult<Bound<'py, PyAny>> + Send + 'static,
+        C: for<'py> FnOnce(Bound<'py, PyAny>) -> PyResult<R> + Send + 'static,
+    {
+        self.call_with(Some((context, true)), make, conv)
+    }
+
+    fn call_with<R, M, C>(
+        self: &Arc<Self>,
+        context: Option<(Py<PyAny>, bool)>,
+        make: M,
+        conv: C,
+    ) -> CallFuture<R>
     where
         R: Send + 'static,
         M: for<'py> FnOnce(Python<'py>) -> PyResult<Bound<'py, PyAny>> + Send + 'static,
@@ -484,16 +617,33 @@ impl Bridge {
         let (tx, rx) = oneshot::channel();
         let slot = Arc::new(Slot(Mutex::new(None)));
         let (s, b) = (slot.clone(), self.clone());
-        self.push(JobKind::Boxed(Box::new(move |py| b.run_call(py, context, make, conv, tx, s))));
-        CallFuture { rx, slot, bridge: self.clone(), done: false, cancel_on_drop: true }
+        self.push(JobKind::Boxed(Box::new(move |py| {
+            b.run_call(py, context, make, conv, tx, s)
+        })));
+        CallFuture {
+            rx,
+            slot,
+            bridge: self.clone(),
+            done: false,
+            cancel_on_drop: true,
+        }
     }
 
-    fn start_task<'py>(&self, py: Python<'py>, obj: Bound<'py, PyAny>, ctx: Option<&Py<PyAny>>) -> PyResult<Option<Bound<'py, PyAny>>> {
+    fn start_task<'py>(
+        &self,
+        py: Python<'py>,
+        obj: Bound<'py, PyAny>,
+        ctx: Option<&Py<PyAny>>,
+        shared: bool,
+    ) -> PyResult<Option<Bound<'py, PyAny>>> {
         let task_cls = self.task_cls.bind(py);
         let lp = self.event_loop.bind(py);
         let is_coro = obj.get_type().is(self.coroutine_type.bind(py));
         if !is_coro && !obj.hasattr(intern!(py, "__await__"))? {
             return Ok(None);
+        }
+        if is_coro && ctx.is_none() {
+            return task_cls.call((obj,), Some(self.task_kw.bind(py))).map(Some);
         }
         let kw = PyDict::new(py);
         kw.set_item("loop", lp)?;
@@ -502,18 +652,43 @@ impl Bridge {
                 kw.set_item("eager_start", true)?;
             }
             return match ctx {
-                Some(c) => c.bind(py).call_method(intern!(py, "run"), (task_cls, obj), Some(&kw)).map(Some),
+                Some(c) if shared && py.version_info() >= (3, 11) => {
+                    kw.set_item("context", c)?;
+                    task_cls.call((obj,), Some(&kw)).map(Some)
+                }
+                Some(c) => c
+                    .bind(py)
+                    .call_method(intern!(py, "run"), (task_cls, obj), Some(&kw))
+                    .map(Some),
                 None => task_cls.call((obj,), Some(&kw)).map(Some),
             };
         }
         match ctx {
-            Some(c) => c.bind(py).call_method(intern!(py, "run"), (self.ensure_future.bind(py), obj), Some(&kw)).map(Some),
-            None => self.ensure_future.bind(py).call((obj,), Some(&kw)).map(Some),
+            Some(c) => c
+                .bind(py)
+                .call_method(
+                    intern!(py, "run"),
+                    (self.ensure_future.bind(py), obj),
+                    Some(&kw),
+                )
+                .map(Some),
+            None => self
+                .ensure_future
+                .bind(py)
+                .call((obj,), Some(&kw))
+                .map(Some),
         }
     }
 
-    fn run_call<R, M, C>(self: &Arc<Self>, py: Python<'_>, ctx: Option<Py<PyAny>>, make: M, conv: C, tx: oneshot::Sender<PyResult<R>>, slot: Arc<Slot>)
-    where
+    fn run_call<R, M, C>(
+        self: &Arc<Self>,
+        py: Python<'_>,
+        ctx: Option<(Py<PyAny>, bool)>,
+        make: M,
+        conv: C,
+        tx: oneshot::Sender<PyResult<R>>,
+        slot: Arc<Slot>,
+    ) where
         R: Send + 'static,
         M: for<'py> FnOnce(Python<'py>) -> PyResult<Bound<'py, PyAny>>,
         C: for<'py> FnOnce(Bound<'py, PyAny>) -> PyResult<R> + Send + 'static,
@@ -522,22 +697,34 @@ impl Bridge {
             Ok(o) => o,
             Err(e) => return drop(tx.send(Err(e))),
         };
-        let ctx = ctx.filter(|c| !c.is_none(py));
-        let started = match self.start_task(py, obj.clone(), ctx.as_ref()) {
+        let (ctx, shared) = match ctx {
+            Some((c, shared)) if !c.is_none(py) => (Some(c), shared),
+            _ => (None, false),
+        };
+        let started = match self.start_task(py, obj.clone(), ctx.as_ref(), shared) {
             Ok(s) => s,
             Err(e) => return drop(tx.send(Err(e))),
         };
-        let Some(task) = started else { return drop(tx.send(conv(obj))) };
-        let finished = task.call_method0(intern!(py, "done")).and_then(|d| d.is_truthy()).unwrap_or(false);
+        let Some(task) = started else {
+            return drop(tx.send(conv(obj)));
+        };
+        let finished = self
+            .task_done
+            .bind(py)
+            .call1((&task,))
+            .and_then(|d| d.is_truthy())
+            .unwrap_or(false);
         if finished {
-            return drop(tx.send(task.call_method0(intern!(py, "result")).and_then(conv)));
+            return drop(tx.send(self.task_result.bind(py).call1((&task,)).and_then(conv)));
         }
         *slot.0.lock().unwrap() = Some(task.clone().unbind());
         let cb = DoneCb(Mutex::new(Some(Box::new(move |t: &Bound<'_, PyAny>| {
             slot.0.lock().unwrap().take();
             let _ = tx.send(t.call_method0(intern!(t.py(), "result")).and_then(conv));
         }))));
-        if let Err(e) = Py::new(py, cb).and_then(|cb| task.call_method1(intern!(py, "add_done_callback"), (cb,))) {
+        if let Err(e) = Py::new(py, cb)
+            .and_then(|cb| task.call_method1(intern!(py, "add_done_callback"), (cb,)))
+        {
             self.report(py, "pyaio: add_done_callback failed", &e);
         }
     }
@@ -563,7 +750,11 @@ struct AbortOnCancel(AbortHandle);
 #[pymethods]
 impl AbortOnCancel {
     fn __call__(&self, fut: &Bound<'_, PyAny>) {
-        if fut.call_method0(intern!(fut.py(), "cancelled")).and_then(|c| c.is_truthy()).unwrap_or(false) {
+        if fut
+            .call_method0(intern!(fut.py(), "cancelled"))
+            .and_then(|c| c.is_truthy())
+            .unwrap_or(false)
+        {
             self.0.abort();
         }
     }
@@ -602,7 +793,12 @@ impl<F: Future> Future for Guard<F> {
 
 pub(crate) fn finish_future(py: Python<'_>, b: &Bridge, fut: &Py<PyAny>, r: PyResult<Py<PyAny>>) {
     let f = fut.bind(py);
-    if b.fut_done.bind(py).call1((f,)).and_then(|d| d.is_truthy()).unwrap_or(true) {
+    if b.fut_done
+        .bind(py)
+        .call1((f,))
+        .and_then(|d| d.is_truthy())
+        .unwrap_or(true)
+    {
         return;
     }
     let res = match r {
@@ -615,15 +811,25 @@ pub(crate) fn finish_future(py: Python<'_>, b: &Bridge, fut: &Py<PyAny>, r: PyRe
 }
 
 pub(crate) fn to_py<T: for<'a> IntoPyObject<'a>>(py: Python<'_>, v: T) -> PyResult<Py<PyAny>> {
-    v.into_pyobject(py).map(|b| b.into_bound().into_any().unbind()).map_err(Into::into)
+    v.into_pyobject(py)
+        .map(|b| b.into_bound().into_any().unbind())
+        .map_err(Into::into)
 }
 
 fn flatten<T>(r: Result<PyResult<T>, String>) -> PyResult<T> {
-    r.unwrap_or_else(|m| Err(err::RustPanic::new_err(format!("rust future panicked: {m}"))))
+    r.unwrap_or_else(|m| {
+        Err(err::RustPanic::new_err(format!(
+            "rust future panicked: {m}"
+        )))
+    })
 }
 
 impl Bridge {
-                pub fn future_into_py<'py, F, T>(self: &Arc<Self>, py: Python<'py>, fut: F) -> PyResult<Bound<'py, PyAny>>
+    pub fn future_into_py<'py, F, T>(
+        self: &Arc<Self>,
+        py: Python<'py>,
+        fut: F,
+    ) -> PyResult<Bound<'py, PyAny>>
     where
         F: Future<Output = PyResult<T>> + Send + 'static,
         T: for<'a> IntoPyObject<'a> + Send + 'static,
@@ -631,7 +837,11 @@ impl Bridge {
         self.into_py(py, fut, true)
     }
 
-        pub fn spawn_into_py<'py, F, T>(self: &Arc<Self>, py: Python<'py>, fut: F) -> PyResult<Bound<'py, PyAny>>
+    pub fn spawn_into_py<'py, F, T>(
+        self: &Arc<Self>,
+        py: Python<'py>,
+        fut: F,
+    ) -> PyResult<Bound<'py, PyAny>>
     where
         F: Future<Output = PyResult<T>> + Send + 'static,
         T: for<'a> IntoPyObject<'a> + Send + 'static,
@@ -639,7 +849,12 @@ impl Bridge {
         self.into_py(py, fut, false)
     }
 
-    fn into_py<'py, F, T>(self: &Arc<Self>, py: Python<'py>, fut: F, inline: bool) -> PyResult<Bound<'py, PyAny>>
+    fn into_py<'py, F, T>(
+        self: &Arc<Self>,
+        py: Python<'py>,
+        fut: F,
+        inline: bool,
+    ) -> PyResult<Bound<'py, PyAny>>
     where
         F: Future<Output = PyResult<T>> + Send + 'static,
         T: for<'a> IntoPyObject<'a> + Send + 'static,
@@ -660,11 +875,18 @@ impl Bridge {
             let r = flatten(fut.await);
             b.push(finish_job(&b, target, r));
         });
-        pyfut.call_method1(intern!(py, "add_done_callback"), (AbortOnCancel(join.abort_handle()),))?;
+        pyfut.call_method1(
+            intern!(py, "add_done_callback"),
+            (AbortOnCancel(join.abort_handle()),),
+        )?;
         Ok(pyfut)
     }
 
-    pub(crate) fn local_into_py<'py, F, T>(self: &Arc<Self>, py: Python<'py>, fut: F) -> PyResult<Bound<'py, PyAny>>
+    pub(crate) fn local_into_py<'py, F, T>(
+        self: &Arc<Self>,
+        py: Python<'py>,
+        fut: F,
+    ) -> PyResult<Bound<'py, PyAny>>
     where
         F: Future<Output = PyResult<T>> + 'static,
         T: for<'a> IntoPyObject<'a> + 'static,
@@ -678,7 +900,10 @@ impl Bridge {
             let r = Python::attach(|py| r.and_then(|v| to_py(py, v)));
             b.push(JobKind::FinishPy { target, res: r });
         });
-        pyfut.call_method1(intern!(py, "add_done_callback"), (AbortOnCancel(join.abort_handle()),))?;
+        pyfut.call_method1(
+            intern!(py, "add_done_callback"),
+            (AbortOnCancel(join.abort_handle()),),
+        )?;
         Ok(pyfut)
     }
 }
