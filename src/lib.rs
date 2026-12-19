@@ -536,6 +536,16 @@ impl<R> CallFuture<R> {
         self.cancel_on_drop = false;
         self
     }
+
+    /// Asks the Python task to cancel and keeps the future, so the caller can await the end of
+    /// the task's own cleanup. Dropping the future instead cancels without waiting.
+    pub fn cancel(&self) {
+        if !self.done {
+            self.bridge.push(JobKind::Cancel {
+                slot: Arc::clone(&self.slot),
+            });
+        }
+    }
 }
 impl<R> Future for CallFuture<R> {
     type Output = PyResult<R>;
