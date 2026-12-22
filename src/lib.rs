@@ -47,7 +47,6 @@ enum JobKind {
         slot: Arc<Slot>,
     },
     Boxed(Job),
-    Void,
 }
 
 fn finish_job<T>(b: &Arc<Bridge>, target: Py<PyAny>, r: PyResult<T>) -> JobKind
@@ -111,23 +110,36 @@ impl Ring {
         }
     }
 
+    /// Queues `job`, or hands it back when the ring is full. A slot is claimed only while it is
+    /// free, so a full ring never overwrites a job that is still queued.
     #[inline]
     fn push(&self, job: JobKind) -> Result<(), JobKind> {
-        let pos = self.enq.0.fetch_add(1, Ordering::Relaxed);
-        let cell = &self.cells[pos & self.mask];
-        let seq = cell.seq.load(Ordering::Acquire);
-        if seq.cast_signed().wrapping_sub(pos.cast_signed()) == 0 {
-            unsafe {
-                (*cell.job.get()).write(job);
+        let mut pos = self.enq.0.load(Ordering::Relaxed);
+        loop {
+            let cell = &self.cells[pos & self.mask];
+            let seq = cell.seq.load(Ordering::Acquire);
+            let dif = seq.cast_signed().wrapping_sub(pos.cast_signed());
+            if dif == 0 {
+                match self.enq.0.compare_exchange_weak(
+                    pos,
+                    pos + 1,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => {
+                        unsafe {
+                            (*cell.job.get()).write(job);
+                        }
+                        cell.seq.store(pos + 1, Ordering::Release);
+                        return Ok(());
+                    }
+                    Err(current) => pos = current,
+                }
+            } else if dif < 0 {
+                return Err(job);
+            } else {
+                pos = self.enq.0.load(Ordering::Relaxed);
             }
-            cell.seq.store(pos + 1, Ordering::Release);
-            Ok(())
-        } else {
-            unsafe {
-                (*cell.job.get()).write(JobKind::Void);
-            }
-            cell.seq.store(pos + 1, Ordering::Release);
-            Err(job)
         }
     }
 
@@ -470,9 +482,7 @@ fn drain(py: Python<'_>, b: &Arc<Bridge>) {
         let mut n = 0usize;
         SPARE.with_borrow_mut(|spare| {
             while let Some(job) = b.ring.pop() {
-                if !matches!(job, JobKind::Void) {
-                    spare.push(job);
-                }
+                spare.push(job);
             }
             spare.append(&mut *b.overflow.lock().unwrap());
             n = spare.len();
@@ -499,12 +509,14 @@ fn run_job(py: Python<'_>, b: &Bridge, job: JobKind) {
         }
         JobKind::FinishPy { target, res } => finish_future(py, b, &target, res),
         JobKind::Cancel { slot } => {
-            if let Some(t) = slot.0.lock().unwrap().take() {
+            // The slot keeps the task alive until its done callback clears it, so a cancelled
+            // task can finish its cleanup even when nothing else refers to it.
+            let task = slot.0.lock().unwrap().as_ref().map(|t| t.clone_ref(py));
+            if let Some(t) = task {
                 let _ = t.bind(py).call_method0(intern!(py, "cancel"));
             }
         }
         JobKind::Boxed(f) => f(py),
-        JobKind::Void => {}
     }));
 }
 
@@ -538,9 +550,11 @@ impl<R> CallFuture<R> {
     }
 
     /// Asks the Python task to cancel and keeps the future, so the caller can await the end of
-    /// the task's own cleanup. Dropping the future instead cancels without waiting.
-    pub fn cancel(&self) {
-        if !self.done {
+    /// the task's own cleanup. Dropping the future instead cancels without waiting. The task is
+    /// cancelled once: a second cancel would interrupt the cleanup this waits for.
+    pub fn cancel(&mut self) {
+        if !self.done && self.cancel_on_drop {
+            self.cancel_on_drop = false;
             self.bridge.push(JobKind::Cancel {
                 slot: Arc::clone(&self.slot),
             });
