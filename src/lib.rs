@@ -511,7 +511,18 @@ fn run_job(py: Python<'_>, b: &Bridge, job: JobKind) {
         JobKind::Cancel { slot } => {
             // The slot keeps the task alive until its done callback clears it, so a cancelled
             // task can finish its cleanup even when nothing else refers to it.
-            let task = slot.0.lock().unwrap().as_ref().map(|t| t.clone_ref(py));
+            let task = {
+                let mut state = slot.0.lock().unwrap();
+                match &*state {
+                    SlotState::Running(task) => Some(task.clone_ref(py)),
+                    // the call's start job is still queued, for example in the overflow
+                    SlotState::Empty => {
+                        *state = SlotState::CancelRequested;
+                        None
+                    }
+                    SlotState::CancelRequested => None,
+                }
+            };
             if let Some(t) = task {
                 let _ = t.bind(py).call_method0(intern!(py, "cancel"));
             }
@@ -520,7 +531,19 @@ fn run_job(py: Python<'_>, b: &Bridge, job: JobKind) {
     }));
 }
 
-struct Slot(Mutex<Option<Py<PyAny>>>);
+/// The Python task of a call, as the event loop thread sees it.
+#[derive(Default)]
+enum SlotState {
+    /// The task does not exist yet, or it has finished.
+    #[default]
+    Empty,
+    /// A cancel arrived before the task existed; the task is cancelled when it starts.
+    CancelRequested,
+    /// The task, kept alive until its done callback runs so that its cleanup can finish.
+    Running(Py<PyAny>),
+}
+
+struct Slot(Mutex<SlotState>);
 
 type DoneFn = Box<dyn FnOnce(&Bound<'_, PyAny>) + Send>;
 
@@ -541,6 +564,7 @@ pub struct CallFuture<R> {
     bridge: Arc<Bridge>,
     done: bool,
     cancel_on_drop: bool,
+    cancelled: bool,
 }
 impl<R> CallFuture<R> {
     #[must_use]
@@ -550,11 +574,12 @@ impl<R> CallFuture<R> {
     }
 
     /// Asks the Python task to cancel and keeps the future, so the caller can await the end of
-    /// the task's own cleanup. Dropping the future instead cancels without waiting. The task is
-    /// cancelled once: a second cancel would interrupt the cleanup this waits for.
+    /// the task's own cleanup. Dropping the future instead cancels without waiting, unless the
+    /// future is detached. The task is cancelled once: a second cancel would interrupt the
+    /// cleanup this waits for.
     pub fn cancel(&mut self) {
-        if !self.done && self.cancel_on_drop {
-            self.cancel_on_drop = false;
+        if !self.done && !self.cancelled {
+            self.cancelled = true;
             self.bridge.push(JobKind::Cancel {
                 slot: Arc::clone(&self.slot),
             });
@@ -579,7 +604,7 @@ impl<R> Future for CallFuture<R> {
 }
 impl<R> Drop for CallFuture<R> {
     fn drop(&mut self) {
-        if !self.done && self.cancel_on_drop {
+        if !self.done && self.cancel_on_drop && !self.cancelled {
             self.bridge.push(JobKind::Cancel {
                 slot: self.slot.clone(),
             });
@@ -639,7 +664,7 @@ impl Bridge {
         C: for<'py> FnOnce(Bound<'py, PyAny>) -> PyResult<R> + Send + 'static,
     {
         let (tx, rx) = oneshot::channel();
-        let slot = Arc::new(Slot(Mutex::new(None)));
+        let slot = Arc::new(Slot(Mutex::default()));
         let (s, b) = (slot.clone(), self.clone());
         self.push(JobKind::Boxed(Box::new(move |py| {
             b.run_call(py, context, make, conv, tx, s)
@@ -650,6 +675,7 @@ impl Bridge {
             bridge: self.clone(),
             done: false,
             cancel_on_drop: true,
+            cancelled: false,
         }
     }
 
@@ -741,15 +767,21 @@ impl Bridge {
         if finished {
             return drop(tx.send(self.task_result.bind(py).call1((&task,)).and_then(conv)));
         }
-        *slot.0.lock().unwrap() = Some(task.clone().unbind());
+        let previous = std::mem::replace(
+            &mut *slot.0.lock().unwrap(),
+            SlotState::Running(task.clone().unbind()),
+        );
         let cb = DoneCb(Mutex::new(Some(Box::new(move |t: &Bound<'_, PyAny>| {
-            slot.0.lock().unwrap().take();
+            *slot.0.lock().unwrap() = SlotState::Empty;
             let _ = tx.send(t.call_method0(intern!(t.py(), "result")).and_then(conv));
         }))));
         if let Err(e) = Py::new(py, cb)
             .and_then(|cb| task.call_method1(intern!(py, "add_done_callback"), (cb,)))
         {
             self.report(py, "pyaio: add_done_callback failed", &e);
+        }
+        if matches!(previous, SlotState::CancelRequested) {
+            let _ = task.call_method0(intern!(py, "cancel"));
         }
     }
 }
